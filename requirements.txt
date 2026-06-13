@@ -1,0 +1,5 @@
+flask
+gunicorn
+sentence-transformers
+mysql-connector-python
+numpy
