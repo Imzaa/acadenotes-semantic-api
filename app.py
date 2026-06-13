@@ -3,15 +3,17 @@ import json
 import re
 import uuid
 import numpy as np
+import requests
 import mysql.connector
 
 from flask import Flask, request, jsonify
-from sentence_transformers import SentenceTransformer
 
 app = Flask(__name__)
 
-MODEL_NAME = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-model = SentenceTransformer(MODEL_NAME)
+EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+HF_TOKEN = os.getenv("HF_TOKEN", "")
+
+HF_EMBED_URL = f"https://api-inference.huggingface.co/pipeline/feature-extraction/{EMBED_MODEL}"
 
 
 def get_db():
@@ -21,6 +23,7 @@ def get_db():
         user=os.environ["DB_USER"],
         password=os.environ["DB_PASSWORD"],
         database=os.environ["DB_NAME"],
+        connection_timeout=10,
     )
 
 
@@ -51,23 +54,81 @@ def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 150):
     return chunks
 
 
+def normalize_vector(vector):
+    vector = np.array(vector, dtype=float)
+    norm = np.linalg.norm(vector)
+
+    if norm == 0:
+        return []
+
+    return (vector / norm).astype(float).tolist()
+
+
+def hf_embed(text: str):
+    headers = {}
+
+    if HF_TOKEN:
+        headers["Authorization"] = f"Bearer {HF_TOKEN}"
+
+    payload = {
+        "inputs": text,
+        "options": {
+            "wait_for_model": True
+        }
+    }
+
+    response = requests.post(
+        HF_EMBED_URL,
+        headers=headers,
+        json=payload,
+        timeout=60
+    )
+
+    if response.status_code < 200 or response.status_code >= 300:
+        raise RuntimeError(f"HF API error {response.status_code}: {response.text}")
+
+    data = response.json()
+
+    if isinstance(data, dict) and "error" in data:
+        raise RuntimeError(data["error"])
+
+    arr = np.array(data, dtype=float)
+
+    # Hugging Face may return token embeddings.
+    # Average them into one document vector.
+    while arr.ndim > 1:
+        arr = arr.mean(axis=0)
+
+    return normalize_vector(arr)
+
+
 def make_embedding(text: str):
     chunks = chunk_text(text)
 
     if not chunks:
         return []
 
-    vectors = model.encode(chunks, normalize_embeddings=True)
+    # Limit chunks so one PDF does not make too many API calls
+    chunks = chunks[:5]
 
-    mean_vector = np.mean(vectors, axis=0)
-    norm = np.linalg.norm(mean_vector)
+    vectors = []
 
-    if norm == 0:
+    for chunk in chunks:
+        try:
+            vector = hf_embed(chunk)
+
+            if vector:
+                vectors.append(vector)
+
+        except Exception as e:
+            print(f"Embedding error: {e}")
+
+    if not vectors:
         return []
 
-    mean_vector = mean_vector / norm
+    mean_vector = np.mean(np.array(vectors, dtype=float), axis=0)
 
-    return mean_vector.astype(float).tolist()
+    return normalize_vector(mean_vector)
 
 
 def cosine_similarity(a, b):
@@ -127,6 +188,14 @@ def count_words(raw_text: str, query: str):
     return total
 
 
+@app.route("/", methods=["GET"])
+def home():
+    return jsonify({
+        "status": "ok",
+        "message": "AcadeNotes Semantic API"
+    })
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
@@ -148,6 +217,24 @@ def db_test():
         return jsonify({
             "status": "ok",
             "message": "Database connection successful"
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+
+@app.route("/embed-test", methods=["GET"])
+def embed_test():
+    try:
+        vector = make_embedding("This is a test sentence for semantic search.")
+
+        return jsonify({
+            "status": "ok",
+            "dimension": len(vector),
+            "preview": vector[:5]
         })
 
     except Exception as e:
@@ -216,6 +303,7 @@ def index_file():
         return jsonify({
             "status": "ok",
             "file_id": file_id,
+            "dimension": len(embedding),
             "message": "File indexed successfully"
         })
 
@@ -307,4 +395,5 @@ def search():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
