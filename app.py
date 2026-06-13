@@ -1,10 +1,8 @@
 import os
 import json
 import re
-import uuid
 import numpy as np
 import requests
-import mysql.connector
 
 from flask import Flask, request, jsonify
 
@@ -13,18 +11,18 @@ app = Flask(__name__)
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 
-HF_EMBED_URL = f"https://api-inference.huggingface.co/pipeline/feature-extraction/{EMBED_MODEL}"
+# Try multiple Hugging Face endpoint styles because some accounts/models use different routing.
+ENDPOINTS = []
 
+custom_url = os.getenv("HF_EMBED_URL", "").strip()
+if custom_url:
+    ENDPOINTS.append(custom_url)
 
-def get_db():
-    return mysql.connector.connect(
-        host=os.environ["DB_HOST"],
-        port=int(os.getenv("DB_PORT", "3306")),
-        user=os.environ["DB_USER"],
-        password=os.environ["DB_PASSWORD"],
-        database=os.environ["DB_NAME"],
-        connection_timeout=10,
-    )
+ENDPOINTS.extend([
+    f"https://api-inference.huggingface.co/pipeline/feature-extraction/{EMBED_MODEL}",
+    f"https://router.huggingface.co/hf-inference/models/{EMBED_MODEL}/pipeline/feature-extraction",
+    f"https://router.huggingface.co/hf-inference/pipeline/feature-extraction/{EMBED_MODEL}",
+])
 
 
 def clean_text(text: str) -> str:
@@ -64,8 +62,37 @@ def normalize_vector(vector):
     return (vector / norm).astype(float).tolist()
 
 
+def parse_hf_response(data):
+    """
+    Hugging Face feature-extraction can return:
+    - [384 values]
+    - [[token vectors]]
+    - [[[token vectors]]]
+    This function averages token vectors into one sentence/document vector.
+    """
+    if isinstance(data, dict):
+        if "error" in data:
+            raise RuntimeError(data["error"])
+
+        if "embedding" in data:
+            data = data["embedding"]
+        elif "embeddings" in data:
+            data = data["embeddings"]
+        else:
+            raise RuntimeError(f"Unexpected HF response: {data}")
+
+    arr = np.array(data, dtype=float)
+
+    while arr.ndim > 1:
+        arr = arr.mean(axis=0)
+
+    return normalize_vector(arr)
+
+
 def hf_embed(text: str):
-    headers = {}
+    headers = {
+        "Content-Type": "application/json"
+    }
 
     if HF_TOKEN:
         headers["Authorization"] = f"Bearer {HF_TOKEN}"
@@ -77,29 +104,33 @@ def hf_embed(text: str):
         }
     }
 
-    response = requests.post(
-        HF_EMBED_URL,
-        headers=headers,
-        json=payload,
-        timeout=60
-    )
+    errors = []
 
-    if response.status_code < 200 or response.status_code >= 300:
-        raise RuntimeError(f"HF API error {response.status_code}: {response.text}")
+    for url in ENDPOINTS:
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=60
+            )
 
-    data = response.json()
+            if response.status_code < 200 or response.status_code >= 300:
+                errors.append(f"{url} -> HTTP {response.status_code}: {response.text[:300]}")
+                continue
 
-    if isinstance(data, dict) and "error" in data:
-        raise RuntimeError(data["error"])
+            data = response.json()
+            vector = parse_hf_response(data)
 
-    arr = np.array(data, dtype=float)
+            if vector:
+                return vector
 
-    # Hugging Face may return token embeddings.
-    # Average them into one document vector.
-    while arr.ndim > 1:
-        arr = arr.mean(axis=0)
+            errors.append(f"{url} -> Empty vector")
 
-    return normalize_vector(arr)
+        except Exception as e:
+            errors.append(f"{url} -> {str(e)}")
+
+    raise RuntimeError("All embedding endpoints failed: " + " | ".join(errors))
 
 
 def make_embedding(text: str):
@@ -108,20 +139,16 @@ def make_embedding(text: str):
     if not chunks:
         return []
 
-    # Limit chunks so one PDF does not make too many API calls
+    # Limit chunks so one PDF does not call Hugging Face too many times.
     chunks = chunks[:5]
 
     vectors = []
 
     for chunk in chunks:
-        try:
-            vector = hf_embed(chunk)
+        vector = hf_embed(chunk)
 
-            if vector:
-                vectors.append(vector)
-
-        except Exception as e:
-            print(f"Embedding error: {e}")
+        if vector:
+            vectors.append(vector)
 
     if not vectors:
         return []
@@ -188,6 +215,24 @@ def count_words(raw_text: str, query: str):
     return total
 
 
+def decode_vector(value):
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return value
+
+    if isinstance(value, str):
+        value = value.strip()
+
+        if value == "" or value == "[]":
+            return []
+
+        return json.loads(value)
+
+    return []
+
+
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
@@ -204,28 +249,6 @@ def health():
     })
 
 
-@app.route("/db-test", methods=["GET"])
-def db_test():
-    try:
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1")
-        cursor.fetchone()
-        cursor.close()
-        conn.close()
-
-        return jsonify({
-            "status": "ok",
-            "message": "Database connection successful"
-        })
-
-    except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
-
 @app.route("/embed-test", methods=["GET"])
 def embed_test():
     try:
@@ -240,128 +263,86 @@ def embed_test():
     except Exception as e:
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": str(e),
+            "dimension": 0,
+            "preview": []
         }), 500
 
 
-@app.route("/index", methods=["POST"])
-def index_file():
-    data = request.get_json(force=True)
-
-    file_id = data.get("file_id")
-    raw_text = clean_text(data.get("raw_text", ""))
-
-    if not file_id:
-        return jsonify({"error": "file_id is required"}), 400
-
-    if not raw_text:
-        return jsonify({"error": "raw_text is empty"}), 400
-
-    embedding = make_embedding(raw_text)
-
-    if not embedding:
-        return jsonify({"error": "embedding failed"}), 500
-
-    embedding_json = json.dumps(embedding)
-
+@app.route("/embed", methods=["POST"])
+def embed():
     try:
-        conn = get_db()
-        cursor = conn.cursor(dictionary=True)
+        data = request.get_json(force=True)
+        text = clean_text(data.get("text", ""))
 
-        cursor.execute(
-            "SELECT content_id FROM file_content WHERE file_id = %s",
-            (file_id,)
-        )
+        if not text:
+            return jsonify({
+                "status": "error",
+                "message": "text is required",
+                "embedding": [],
+                "dimension": 0
+            }), 400
 
-        existing = cursor.fetchone()
+        vector = make_embedding(text)
 
-        if existing:
-            cursor.execute(
-                """
-                UPDATE file_content
-                SET raw_text = %s,
-                    vector_embedding = %s
-                WHERE file_id = %s
-                """,
-                (raw_text, embedding_json, file_id)
-            )
-        else:
-            cursor.execute(
-                """
-                INSERT INTO file_content
-                    (content_id, file_id, vector_embedding, raw_text)
-                VALUES
-                    (%s, %s, %s, %s)
-                """,
-                ("CONTENT_" + uuid.uuid4().hex[:16], file_id, embedding_json, raw_text)
-            )
-
-        conn.commit()
-        cursor.close()
-        conn.close()
+        if not vector:
+            return jsonify({
+                "status": "error",
+                "message": "Embedding returned empty vector",
+                "embedding": [],
+                "dimension": 0
+            }), 500
 
         return jsonify({
             "status": "ok",
-            "file_id": file_id,
-            "dimension": len(embedding),
-            "message": "File indexed successfully"
+            "dimension": len(vector),
+            "embedding": vector
         })
 
     except Exception as e:
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": str(e),
+            "embedding": [],
+            "dimension": 0
         }), 500
 
 
 @app.route("/search", methods=["POST"])
 def search():
-    data = request.get_json(force=True)
-
-    query = clean_text(data.get("query", ""))
-    top_k = int(data.get("top_k", 10))
-    min_score = float(data.get("min_score", 0.25))
-
-    if len(query) < 2:
-        return jsonify([])
-
-    query_embedding = make_embedding(query)
-
-    if not query_embedding:
-        return jsonify([])
-
     try:
-        conn = get_db()
-        cursor = conn.cursor(dictionary=True)
+        data = request.get_json(force=True)
 
-        cursor.execute(
-            """
-            SELECT
-                f.file_id,
-                f.file_name,
-                f.subject_code,
-                f.description,
-                f.file_path,
-                fc.raw_text,
-                fc.vector_embedding
-            FROM file_content fc
-            JOIN `file` f ON f.file_id = fc.file_id
-            WHERE fc.vector_embedding IS NOT NULL
-              AND fc.vector_embedding != ''
-              AND fc.vector_embedding != '[]'
-            """
-        )
+        query = clean_text(data.get("query", ""))
+        documents = data.get("documents", [])
+        top_k = int(data.get("top_k", 10))
+        min_score = float(data.get("min_score", 0.25))
 
-        rows = cursor.fetchall()
-        cursor.close()
-        conn.close()
+        if len(query) < 2:
+            return jsonify([])
+
+        if not documents:
+            return jsonify({
+                "status": "error",
+                "message": "documents array is required because Render cannot access your MySQL directly"
+            }), 400
+
+        query_embedding = make_embedding(query)
+
+        if not query_embedding:
+            return jsonify([])
 
         results = []
 
-        for row in rows:
+        for doc in documents:
             try:
-                doc_embedding = json.loads(row["vector_embedding"])
+                doc_embedding = decode_vector(
+                    doc.get("vector_embedding") or doc.get("embedding")
+                )
             except Exception:
+                continue
+
+            if not doc_embedding:
                 continue
 
             score = cosine_similarity(query_embedding, doc_embedding)
@@ -369,14 +350,14 @@ def search():
             if score < min_score:
                 continue
 
-            raw_text = row.get("raw_text") or ""
+            raw_text = doc.get("raw_text") or ""
             snippet = extract_snippet(raw_text, query)
 
             results.append({
-                "file_id": row["file_id"],
-                "file_name": row["file_name"],
-                "subject_code": row.get("subject_code") or "",
-                "description": row.get("description") or "",
+                "file_id": doc.get("file_id"),
+                "file_name": doc.get("file_name") or "Unknown",
+                "subject_code": doc.get("subject_code") or "",
+                "description": doc.get("description") or "",
                 "snippet": snippet,
                 "context_sentences": [snippet],
                 "score": round(score, 4),
