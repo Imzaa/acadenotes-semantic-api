@@ -1,9 +1,11 @@
 import os
 import json
 import re
+import io
+
 import numpy as np
 import requests
-
+from pypdf import PdfReader
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
@@ -11,7 +13,6 @@ app = Flask(__name__)
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 
-# Try multiple Hugging Face endpoint styles because some accounts/models use different routing.
 ENDPOINTS = []
 
 custom_url = os.getenv("HF_EMBED_URL", "").strip()
@@ -19,9 +20,9 @@ if custom_url:
     ENDPOINTS.append(custom_url)
 
 ENDPOINTS.extend([
-    f"https://api-inference.huggingface.co/pipeline/feature-extraction/{EMBED_MODEL}",
     f"https://router.huggingface.co/hf-inference/models/{EMBED_MODEL}/pipeline/feature-extraction",
     f"https://router.huggingface.co/hf-inference/pipeline/feature-extraction/{EMBED_MODEL}",
+    f"https://api-inference.huggingface.co/pipeline/feature-extraction/{EMBED_MODEL}",
 ])
 
 
@@ -63,13 +64,6 @@ def normalize_vector(vector):
 
 
 def parse_hf_response(data):
-    """
-    Hugging Face feature-extraction can return:
-    - [384 values]
-    - [[token vectors]]
-    - [[[token vectors]]]
-    This function averages token vectors into one sentence/document vector.
-    """
     if isinstance(data, dict):
         if "error" in data:
             raise RuntimeError(data["error"])
@@ -83,6 +77,11 @@ def parse_hf_response(data):
 
     arr = np.array(data, dtype=float)
 
+    # HF feature extraction can return:
+    # [384]
+    # [[token vectors]]
+    # [[[token vectors]]]
+    # Average until it becomes one vector.
     while arr.ndim > 1:
         arr = arr.mean(axis=0)
 
@@ -116,7 +115,9 @@ def hf_embed(text: str):
             )
 
             if response.status_code < 200 or response.status_code >= 300:
-                errors.append(f"{url} -> HTTP {response.status_code}: {response.text[:300]}")
+                errors.append(
+                    f"{url} -> HTTP {response.status_code}: {response.text[:300]}"
+                )
                 continue
 
             data = response.json()
@@ -139,7 +140,7 @@ def make_embedding(text: str):
     if not chunks:
         return []
 
-    # Limit chunks so one PDF does not call Hugging Face too many times.
+    # Limit chunks so one PDF does not call HF too many times.
     chunks = chunks[:5]
 
     vectors = []
@@ -156,6 +157,18 @@ def make_embedding(text: str):
     mean_vector = np.mean(np.array(vectors, dtype=float), axis=0)
 
     return normalize_vector(mean_vector)
+
+
+def extract_pdf_text_from_bytes(pdf_bytes: bytes) -> str:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+
+    texts = []
+
+    for page in reader.pages:
+        page_text = page.extract_text() or ""
+        texts.append(page_text)
+
+    return clean_text(" ".join(texts))
 
 
 def cosine_similarity(a, b):
@@ -182,6 +195,7 @@ def extract_snippet(raw_text: str, query: str):
 
     for word in words:
         position = lower_text.find(word)
+
         if position != -1:
             break
 
@@ -303,6 +317,115 @@ def embed():
         return jsonify({
             "status": "error",
             "message": str(e),
+            "embedding": [],
+            "dimension": 0
+        }), 500
+
+
+@app.route("/extract-test", methods=["POST"])
+def extract_test():
+    try:
+        if "file" not in request.files:
+            return jsonify({
+                "status": "error",
+                "message": "PDF file is required",
+                "raw_text": "",
+                "text_length": 0
+            }), 400
+
+        uploaded_file = request.files["file"]
+        pdf_bytes = uploaded_file.read()
+
+        if not pdf_bytes:
+            return jsonify({
+                "status": "error",
+                "message": "Uploaded PDF is empty",
+                "raw_text": "",
+                "text_length": 0
+            }), 400
+
+        raw_text = extract_pdf_text_from_bytes(pdf_bytes)
+
+        return jsonify({
+            "status": "ok" if raw_text else "error",
+            "message": "Text extracted" if raw_text else "No readable text extracted from PDF",
+            "file_name": uploaded_file.filename,
+            "text_length": len(raw_text),
+            "raw_text_preview": raw_text[:500],
+            "raw_text": raw_text
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e),
+            "raw_text": "",
+            "text_length": 0
+        }), 500
+
+
+@app.route("/extract-embed", methods=["POST"])
+def extract_embed():
+    try:
+        if "file" not in request.files:
+            return jsonify({
+                "status": "error",
+                "message": "PDF file is required",
+                "raw_text": "",
+                "embedding": [],
+                "dimension": 0
+            }), 400
+
+        uploaded_file = request.files["file"]
+        pdf_bytes = uploaded_file.read()
+
+        if not pdf_bytes:
+            return jsonify({
+                "status": "error",
+                "message": "Uploaded PDF is empty",
+                "raw_text": "",
+                "embedding": [],
+                "dimension": 0
+            }), 400
+
+        raw_text = extract_pdf_text_from_bytes(pdf_bytes)
+
+        if not raw_text:
+            return jsonify({
+                "status": "error",
+                "message": "No readable text extracted from PDF",
+                "raw_text": "",
+                "embedding": [],
+                "dimension": 0
+            }), 500
+
+        vector = make_embedding(raw_text)
+
+        if not vector:
+            return jsonify({
+                "status": "error",
+                "message": "Text extracted, but embedding failed",
+                "raw_text": raw_text,
+                "text_length": len(raw_text),
+                "embedding": [],
+                "dimension": 0
+            }), 500
+
+        return jsonify({
+            "status": "ok",
+            "message": "PDF extracted and embedded successfully",
+            "file_name": uploaded_file.filename,
+            "raw_text": raw_text,
+            "text_length": len(raw_text),
+            "embedding": vector,
+            "dimension": len(vector)
+        })
+
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e),
+            "raw_text": "",
             "embedding": [],
             "dimension": 0
         }), 500
